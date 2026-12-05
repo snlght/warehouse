@@ -10,7 +10,7 @@
     part = <<>>,
     status = <<>>,
     reserved_by = <<>>,
-    reserved_at = <<>>
+    reserved_at = 0
 }).
 
 -endif.

@@ -13,8 +13,23 @@ defmodule WMS.ServiceOrderCoordinator do
     GenServer.call(__MODULE__, {:create, command_id, fields})
   end
 
+  def advance_status(service_order_id) do
+    GenServer.call(__MODULE__, {:advance_status, service_order_id})
+  end
+
   def void(command_id, reason, actor) do
     GenServer.call(__MODULE__, {:void, command_id, reason, actor})
+  end
+
+  @impl true
+  def handle_call({:advance_status, service_order_id}, _from, state) do
+    case prepare_status_transition(service_order_id) do
+      {:ok, _order, _updated_order, _updated_weapon, new_status, effects} ->
+        {:reply, {:ok, :validated_only, new_status, effects}, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   @impl true
@@ -24,6 +39,7 @@ defmodule WMS.ServiceOrderCoordinator do
         case WMS.ServiceEventRules.get_service_order(business_number) do
           {:ok, _order} ->
             {:reply, {:error, {:service_order_exists, business_number}}, state}
+
           {:error, _reason} ->
             case void_number(business_number, reason, actor) do
               :ok ->
@@ -33,8 +49,9 @@ defmodule WMS.ServiceOrderCoordinator do
                 {:reply, {:error, reason}, state}
             end
         end
-        {:error, reason} ->
-          {:reply, {:error, reason}, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
@@ -203,6 +220,63 @@ defmodule WMS.ServiceOrderCoordinator do
 
       result ->
         {:error, {:service_order_write_failed, result}}
+    end
+  end
+
+  defp validate_transition(order, "Diagnostic", "Repair") do
+    order
+    |> EXO.wms_service_order(:id)
+    |> WMS.DiagnosisRules.ensure_repairable()
+  end
+
+  defp validate_transition(_order, _current_status, _new_status), do: :ok
+
+  defp prepare_status_transition(service_order_id) do
+    with {:ok, order} <-
+           WMS.ServiceEventRules.get_service_order(service_order_id),
+         current_status =
+           order
+           |> EXO.wms_service_order(:service_status)
+           |> :nitro.to_binary(),
+         {:ok, new_status} <-
+           WMS.ServiceOrderRules.next_status(current_status),
+         :ok <-
+           validate_transition(order, current_status, new_status),
+         effects = WMS.ServiceOrderRules.transition_effects(new_status),
+         {:ok, updated_weapon} <- prepare_weapon_update(order, effects) do
+      updated_order =
+        order
+        |> EXO.wms_service_order(service_status: new_status)
+
+      {:ok, order, updated_order, updated_weapon, new_status, effects}
+    end
+  end
+
+  defp prepare_weapon_update(order, effects) do
+    case effects.weapon_status do
+      nil ->
+        {:ok, nil}
+
+      new_weapon_status ->
+        wanted_id =
+          order
+          |> EXO.wms_service_order(:weapon)
+          |> String.to_charlist()
+
+        case :kvs.get(~c"/wms/weapons", wanted_id) do
+          {:ok, weapon} ->
+            updated_weapon =
+              weapon
+              |> EXO.wms_weapon(status: new_weapon_status)
+
+            {:ok, updated_weapon}
+
+          {:error, :not_found} ->
+            {:error, :weapon_not_found}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
     end
   end
 

@@ -362,17 +362,13 @@ defmodule WMS.PartRequirementRules do
     end
   end
 
-    defp requirement_from_ref(ref) do
+  defp requirement_from_ref(ref) do
     req_id =
       ref
       |> EXO.wms_part_requirement_ref(:requirement)
       |> clean()
+
     get_part_requirement(req_id)
-
-
-
-
-
   end
 
   def create(fields) do

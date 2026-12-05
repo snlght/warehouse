@@ -100,57 +100,65 @@ defmodule EXO.WMS.Services do
             :nitro.hide(:frms)
             :nitro.show(:ctrl)
 
-            {:ok, :existing, _order} ->
-              event(:init)
+          {:ok, :existing, _order} ->
+            event(:init)
 
-            {:pending, business_number} ->
-              WMS.UI.show_error(
-                :service_order_error,
-                "Сервісний наряд #{business_number} ще створюється"
-              )
+          {:pending, business_number} ->
+            WMS.UI.show_error(
+              :service_order_error,
+              "Сервісний наряд #{business_number} ще створюється"
+            )
 
-            {:error, reason} ->
-              WMS.UI.show_error(
-                :service_order_error,
-                "Помилка: не вдалося створити сервісний наряд (#{inspect(reason)})"
-              )
+          {:error, reason} ->
+            WMS.UI.show_error(
+              :service_order_error,
+              "Помилка: не вдалося створити сервісний наряд (#{inspect(reason)})"
+            )
         end
     end
   end
 
-  def event({:NextStatus, id}) do
-    order =
-      :kvs.all(~c"/wms/service_orders")
-      |> Enum.find(fn order ->
-        normalize_id(EXO.wms_service_order(order, :id)) == normalize_id(id)
-      end)
+def event({:NextStatus, id}) do
+  order =
+    :kvs.all(~c"/wms/service_orders")
+    |> Enum.find(fn order ->
+      normalize_id(EXO.wms_service_order(order, :id)) == normalize_id(id)
+    end)
 
-    if order != nil do
-      current_status = EXO.wms_service_order(order, :service_status)
-      new_status = next_status(:nitro.to_binary(current_status))
+  if order != nil do
+    current_status =
+      order
+      |> EXO.wms_service_order(:service_status)
+      |> :nitro.to_binary()
 
-      weapon_id = EXO.wms_service_order(order, :weapon)
-      updated_order = EXO.wms_service_order(order, service_status: new_status)
+    case WMS.ServiceOrderRules.next_status(current_status) do
+      {:ok, new_status} ->
+        weapon_id = EXO.wms_service_order(order, :weapon)
+        updated_order = EXO.wms_service_order(order, service_status: new_status)
 
-      case new_status do
-        "Repair" ->
-          update_weapon_status(weapon_id, "repair")
+        case new_status do
+          "Repair" ->
+            update_weapon_status(weapon_id, "repair")
 
-        "Ready" ->
-          update_weapon_status(weapon_id, "active")
+          "Ready" ->
+            update_weapon_status(weapon_id, "active")
 
-        _ ->
-          :ok
-      end
+          _ ->
+            :ok
+        end
 
-      create_weapon_event_from_service_order(order, new_status)
+        create_weapon_event_from_service_order(order, new_status)
 
-      :kvs.remove(order, ~c"/wms/service_orders")
-      :kvs.append(updated_order, ~c"/wms/service_orders")
+        :kvs.remove(order, ~c"/wms/service_orders")
+        :kvs.append(updated_order, ~c"/wms/service_orders")
 
-      event(:init)
+        event(:init)
+
+      {:error, reason} ->
+        IO.inspect(reason, label: "invalid service order transition")
     end
   end
+end
 
   def event({:ChoosePart, requirement_id}) do
     case WMS.PartRequirementRules.get_part_requirement(requirement_id) do
@@ -341,13 +349,6 @@ defmodule EXO.WMS.Services do
     form = mod.new(:none, mod.id(), [])
     :nitro.insert_bottom(:frms, :form.new(form, mod.id(), []))
   end
-
-  def next_status("Init"), do: "Diagnostic"
-  def next_status("Diagnostic"), do: "Repair"
-  def next_status("Repair"), do: "Testing"
-  def next_status("Testing"), do: "Ready"
-  def next_status("Ready"), do: "Ready"
-  def next_status(_), do: "Init"
 
   defp render_repair(order) do
     id =

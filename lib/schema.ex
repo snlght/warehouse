@@ -36,7 +36,9 @@ defmodule EXO do
     :wms_part_requirement,
     :wms_part_reservation,
     :wms_part_requirement_ref,
-    :wms_business_number
+    :wms_business_number,
+    :wms_diagnosis_result_ref
+
   ]
 
   Enum.each(
