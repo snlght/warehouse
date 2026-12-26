@@ -17,15 +17,75 @@ defmodule WMS.ServiceOrderCoordinator do
     GenServer.call(__MODULE__, {:advance_status, service_order_id})
   end
 
+  def advance_status(service_order_id, actor) do
+    GenServer.call(__MODULE__, {:advance_status, service_order_id, actor})
+  end
+
+  def create_weapon_event(fields) do
+    GenServer.call(__MODULE__, {:create_weapon_event, fields})
+  end
+
   def void(command_id, reason, actor) do
     GenServer.call(__MODULE__, {:void, command_id, reason, actor})
   end
 
   @impl true
+  def handle_call({:create_weapon_event, fields}, _from, state) do
+    case WMS.WeaponEventRules.prepare(fields) do
+      {:ok, event} ->
+        case persist_weapon_event(event) do
+          :ok ->
+            {:reply, {:ok, event}, state}
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  @impl true
+  def handle_call({:advance_status, service_order_id, actor}, _from, state) do
+    case prepare_status_transition(service_order_id) do
+      {:ok, order, updated_order, updated_weapon, "Repair", effects} ->
+        case prepare_transition_event(order, effects, actor) do
+          {:ok, event} ->
+            case persist_transition(updated_order, updated_weapon, event) do
+              :ok ->
+                {:reply, {:ok, :updated, "Repair", effects}, state}
+
+              {:error, reason} ->
+                {:reply, {:error, reason}, state}
+            end
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
+
+      {:ok, _order, _updated_order, _updated_weapon, new_status, _effects} ->
+        {:reply, {:error, {:transition_not_implemented, new_status}}, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  @impl true
   def handle_call({:advance_status, service_order_id}, _from, state) do
     case prepare_status_transition(service_order_id) do
-      {:ok, _order, _updated_order, _updated_weapon, new_status, effects} ->
-        {:reply, {:ok, :validated_only, new_status, effects}, state}
+      {:ok, _order, updated_order, _updated_weapon, "Diagnostic", effects} ->
+        case persist_order(updated_order) do
+          :ok ->
+            {:reply, {:ok, :updated, "Diagnostic", effects}, state}
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
+
+      {:ok, _order, _updated_order, _updated_weapon, new_status, _effects} ->
+        {:reply, {:error, {:transition_not_implemented, new_status}}, state}
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -126,6 +186,25 @@ defmodule WMS.ServiceOrderCoordinator do
       service_status: "Init",
       result: ""
     )
+  end
+
+  defp prepare_transition_event(order, effects, actor) do
+    {event_type, event_status} = effects.event
+
+    weapon_id = EXO.wms_service_order(order, :weapon)
+    service_order_id = EXO.wms_service_order(order, :id)
+
+    fields = %{
+      weapon: weapon_id,
+      event_type: event_type,
+      event_status: event_status,
+      actor: actor,
+      source_type: "service_order",
+      source_id: service_order_id,
+      related_service_order: service_order_id
+    }
+
+    WMS.WeaponEventRules.prepare(fields)
   end
 
   defp reserve_number(command_id, number, business_number) do
@@ -249,6 +328,115 @@ defmodule WMS.ServiceOrderCoordinator do
         |> EXO.wms_service_order(service_status: new_status)
 
       {:ok, order, updated_order, updated_weapon, new_status, effects}
+    end
+  end
+
+  defp add_transition_order(batch, updated_order) do
+    id = EXO.wms_service_order(updated_order, :id)
+
+    key =
+      :kvs_rocks.key(
+        ~c"/wms/service_orders",
+        id
+      )
+
+    value = :erlang.term_to_binary(updated_order)
+
+    :rocksdb.batch_put(batch, key, value)
+  end
+
+  defp add_transition_weapon(batch, updated_weapon) do
+    id = EXO.wms_weapon(updated_weapon, :id)
+
+    key =
+      :kvs_rocks.key(
+        ~c"/wms/weapons",
+        id
+      )
+
+    value = :erlang.term_to_binary(updated_weapon)
+
+    :rocksdb.batch_put(batch, key, value)
+  end
+
+  defp add_transition_event(batch, event) do
+    id = EXO.wms_weapon_event(event, :id)
+
+    key =
+      :kvs_rocks.key(
+        ~c"/wms/weapon_events",
+        id
+      )
+
+    value = :erlang.term_to_binary(event)
+
+    :rocksdb.batch_put(batch, key, value)
+  end
+
+  defp add_transition_writer(batch, writer, event) do
+    count = elem(writer, 2)
+
+    event_id = EXO.wms_weapon_event(event, :id)
+
+    feed_key = :kvs_rocks.key(~c"/wms/weapon_events")
+
+    new_cache = {:wms_weapon_event, event_id, feed_key}
+
+    updated_writer =
+      writer
+      |> put_elem(2, count + 1)
+      |> put_elem(3, new_cache)
+
+    key = :kvs_rocks.key(writer)
+
+    value = :erlang.term_to_binary(updated_writer)
+
+    :rocksdb.batch_put(batch, key, value)
+  end
+
+  defp get_weapon_event_writer do
+    feed = ~c"/wms/weapon_events"
+
+    case :kvs.get(:writer, feed) do
+      {:ok, writer} ->
+        {:ok, writer}
+
+      {:error, :not_found} ->
+        {:error, {:writer, feed, 0, [], [], []}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp persist_transition(updated_order, updated_weapon, event) do
+    with {:ok, writer} <- get_weapon_event_writer(),
+         {:ok, batch} <- :rocksdb.batch() do
+      try do
+        with :ok <- add_transition_order(batch, updated_order),
+             :ok <- add_transition_weapon(batch, updated_weapon),
+             :ok <- add_transition_event(batch, event),
+             :ok <- add_transition_writer(batch, writer, event) do
+          :rocksdb.write_batch(:kvs_rocks.ref(), batch, [{:sync, true}])
+        end
+      after
+        :rocksdb.release_batch(batch)
+      end
+    end
+  end
+
+  defp persist_weapon_event(event) do
+    with {:ok, writer} <- get_weapon_event_writer(),
+         {:ok, batch} <-
+           :rocksdb.batch() do
+      try do
+        with :ok <- add_transition_event(batch, event),
+             :ok <- add_transition_writer(batch, writer, event) do
+          :rocksdb.write_batch(:kvs_rocks.ref(), batch, [{:sync, true}])
+        end
+      after
+        :rocksdb.release_batch(batch)
+      end
     end
   end
 

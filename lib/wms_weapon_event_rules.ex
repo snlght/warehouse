@@ -34,10 +34,36 @@ defmodule WMS.WeaponEventRules do
   end
 
   def create(fields) do
+   WMS.ServiceOrderCoordinator.create_weapon_event(fields)
+  end
+
+  defp build_event(fields) do
+    id = :kvs.seq([], [])
+
+    EXO.wms_weapon_event(
+      id: id,
+      weapon: fields.weapon,
+      event_type: fields.event_type,
+      event_status: fields.event_status,
+      actor: fields.actor,
+      source_type: fields.source_type,
+      source_id: fields.source_id,
+      from_storage: fields.from_storage,
+      to_storage: fields.to_storage,
+      related_service_order: fields.related_service_order,
+      related_part: fields.related_part,
+      occurred_at: fields.occurred_at,
+      recorded_at: fields.recorded_at,
+      description: fields.description
+    )
+  end
+
+  def prepare(fields) do
     with {:ok, fields} <- normalize_fields(fields),
          :ok <- validate_fields(fields),
          {:ok, _weapon} <- get_weapon(fields.weapon) do
-      append_event(fields)
+      event = build_event(fields)
+      {:ok, event}
     end
   end
 
@@ -110,36 +136,6 @@ defmodule WMS.WeaponEventRules do
       {:ok, weapon} -> {:ok, weapon}
       {:error, :not_found} -> {:error, "Помилка: зброї з таким ID не існує"}
       {:error, reason} -> {:error, "Помилка читання зброї (#{inspect(reason)})"}
-    end
-  end
-
-  defp append_event(fields) do
-    id = :kvs.seq([], [])
-
-    event =
-      EXO.wms_weapon_event(
-        id: id,
-        weapon: fields.weapon,
-        event_type: fields.event_type,
-        event_status: fields.event_status,
-        actor: fields.actor,
-        source_type: fields.source_type,
-        source_id: fields.source_id,
-        from_storage: fields.from_storage,
-        to_storage: fields.to_storage,
-        related_service_order: fields.related_service_order,
-        related_part: fields.related_part,
-        occurred_at: fields.occurred_at,
-        recorded_at: fields.recorded_at,
-        description: fields.description
-      )
-
-    case :kvs.append(event, ~c"/wms/weapon_events") do
-      ^id ->
-        {:ok, event}
-
-      result ->
-        {:error, "Помилка створення події зброї: #{inspect(result)}"}
     end
   end
 end

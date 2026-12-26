@@ -9,6 +9,11 @@ defmodule EXO.WMS.Services do
     :nitro.clear(:ctrl)
     :nitro.clear(:frms)
 
+    :nitro.insert_bottom(
+      :ctrl,
+      NITRO.panel(id: :service_order_status_error, body: [])
+    )
+
     :nitro.insert_top(
       :tableHead,
       NITRO.panel(
@@ -118,47 +123,37 @@ defmodule EXO.WMS.Services do
     end
   end
 
-def event({:NextStatus, id}) do
-  order =
-    :kvs.all(~c"/wms/service_orders")
-    |> Enum.find(fn order ->
-      normalize_id(EXO.wms_service_order(order, :id)) == normalize_id(id)
-    end)
+  def event({:NextStatus, id}) do
+    result =
+      with {:ok, order} <- WMS.ServiceEventRules.get_service_order(id) do
+        status =
+          order
+          |> EXO.wms_service_order(:service_status)
+          |> :nitro.to_binary()
 
-  if order != nil do
-    current_status =
-      order
-      |> EXO.wms_service_order(:service_status)
-      |> :nitro.to_binary()
-
-    case WMS.ServiceOrderRules.next_status(current_status) do
-      {:ok, new_status} ->
-        weapon_id = EXO.wms_service_order(order, :weapon)
-        updated_order = EXO.wms_service_order(order, service_status: new_status)
-
-        case new_status do
-          "Repair" ->
-            update_weapon_status(weapon_id, "repair")
-
-          "Ready" ->
-            update_weapon_status(weapon_id, "active")
+        case status do
+          "Diagnostic" ->
+            WMS.ServiceOrderCoordinator.advance_status(
+              id,
+              "TEST"
+            )
 
           _ ->
-            :ok
+            WMS.ServiceOrderCoordinator.advance_status(id)
         end
+      end
 
-        create_weapon_event_from_service_order(order, new_status)
-
-        :kvs.remove(order, ~c"/wms/service_orders")
-        :kvs.append(updated_order, ~c"/wms/service_orders")
-
+    case result do
+      {:ok, :updated, _new_status, _effects} ->
         event(:init)
 
       {:error, reason} ->
-        IO.inspect(reason, label: "invalid service order transition")
+        WMS.UI.show_error(
+          :service_order_status_error,
+          "Помилка: не вдалося змінити статус сервісного наряду (#{inspect(reason)})"
+        )
     end
   end
-end
 
   def event({:ChoosePart, requirement_id}) do
     case WMS.PartRequirementRules.get_part_requirement(requirement_id) do
